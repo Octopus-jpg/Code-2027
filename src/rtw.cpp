@@ -1,4 +1,5 @@
 #include "htc/rtw.hpp"
+#include "htc/profiling.hpp"
 #include "htc/runtime_clock.hpp"
 
 #include <algorithm>
@@ -226,6 +227,19 @@ Count RTWSample::witness_size() const {
            gate_input_incidence_count();
 }
 
+Count RTWSample::member_incidence_count() const {
+    Count count = 0;
+    for (const auto& hyperedge : hyperedges) {
+        count += hyperedge.node_count;
+    }
+    return count;
+}
+
+Count RTWSample::stored_structure_units() const {
+    return static_cast<Count>(formula_nodes.size()) + static_cast<Count>(deps.size()) +
+           static_cast<Count>(hyperedges.size()) + member_incidence_count();
+}
+
 void RTWSample::build_indices() {
     const std::size_t formula_n = formula_nodes.size();
     out_dep_offsets_.assign(formula_n + 1U, 0U);
@@ -383,6 +397,23 @@ void RTWStats::add_sample(const RTWSample& sample) {
     total_gates += gates;
     total_gate_input_incidences += gate_inputs;
     total_witness_size += formula_nodes + dependencies + gates + gate_inputs;
+    total_compressed_hyperedges += static_cast<Count>(sample.hyperedges.size());
+    // One logical target gate per member: reuse the count instead of rescanning hyperedges.
+    total_member_incidences += gates;
+    total_stored_structure_units += formula_nodes + dependencies +
+                                   static_cast<Count>(sample.hyperedges.size()) + gates;
+}
+
+double RTWStats::avg_compressed_hyperedges() const {
+    return witness_count == 0U ? 0.0 : static_cast<double>(total_compressed_hyperedges) / witness_count;
+}
+
+double RTWStats::avg_member_incidences() const {
+    return witness_count == 0U ? 0.0 : static_cast<double>(total_member_incidences) / witness_count;
+}
+
+double RTWStats::avg_stored_structure_units() const {
+    return witness_count == 0U ? 0.0 : static_cast<double>(total_stored_structure_units) / witness_count;
 }
 
 double RTWStats::avg_formula_nodes() const {
@@ -587,6 +618,11 @@ Count RTWEvaluator::total_gate_deficit(const RTWSample& sample,
     return deficit;
 }
 
+void RTWCollection::set_profiling(bool enabled) {
+    profiling_enabled_ = enabled;
+    stats_.profile.enabled = enabled;
+}
+
 void RTWCollection::add_sample(RTWSample sample) {
     if (samples_.size() >= static_cast<std::size_t>(kInvalidSampleId)) {
         throw std::overflow_error("too many RTW samples");
@@ -612,6 +648,7 @@ void RTWCollection::add_sample(RTWSample sample) {
     candidate_version_.clear();
     clear_candidate_heap();
     stats_ = RTWCollectionStats{};
+    stats_.profile.enabled = profiling_enabled_;
     gain_cache_ready_ = false;
 }
 
@@ -653,6 +690,7 @@ void RTWCollection::build_global_occurrence_index(NodeId num_nodes) {
     stats_ = RTWCollectionStats{};
     stats_.sample_count = static_cast<Count>(samples_.size());
     stats_.occurrence_index_entries = occurrence_index_entries;
+    stats_.profile.enabled = profiling_enabled_;
     occurrence_ready_ = true;
 
     if (state_ready_) {
@@ -703,6 +741,7 @@ void RTWCollection::initialize_incremental_state() {
 void RTWCollection::initialize_gain_cache() {
     require_occurrence_index();
     require_state_initialized();
+    ScopedProfileTimer profile_timer(profiling_enabled_, &stats_.profile.gain_initialization_seconds);
 
     cached_marginal_gain_.assign(indexed_num_nodes_, 0U);
     cached_progress_score_.assign(indexed_num_nodes_, 0U);
@@ -1530,6 +1569,7 @@ Count RTWCollection::cached_marginal_gain(NodeId candidate) const {
 }
 
 NodeId RTWCollection::best_candidate(bool use_progress_tiebreak) {
+    ScopedProfileTimer profile_timer(profiling_enabled_, &stats_.profile.best_candidate_seconds);
     require_gain_cache_initialized();
     discard_stale_candidate_heap_entries();
     if (candidate_heap_.empty()) {
@@ -1597,6 +1637,7 @@ Count RTWCollection::compute_marginal_gain_for_candidate(NodeId candidate) const
 }
 
 Count RTWCollection::progress_score(NodeId candidate) const {
+    ScopedProfileTimer profile_timer(profiling_enabled_, &stats_.profile.progress_score_seconds);
     require_occurrence_index();
     require_state_initialized();
 
@@ -1617,9 +1658,14 @@ Count RTWCollection::progress_score(NodeId candidate) const {
         compute_progress_signature_for_candidate(candidate);
     if (progress_cache_valid_[candidate] == 0U ||
         cached_progress_signature_[candidate] != current_signature) {
+        if (profiling_enabled_) {
+            ++stats_.profile.progress_cache_misses;
+        }
         cached_progress_score_[candidate] = compute_progress_score_for_candidate(candidate);
         cached_progress_signature_[candidate] = current_signature;
         progress_cache_valid_[candidate] = 1U;
+    } else if (profiling_enabled_) {
+        ++stats_.profile.progress_cache_hits;
     }
     return cached_progress_score_[candidate];
 }
@@ -1738,12 +1784,17 @@ void RTWCollection::add_seed(NodeId seed) {
         bool state_changed = false;
         std::vector<NodeId> activated_nodes;
         std::vector<GateId> affected_gates;
-        if (apply_add_seed(sample,
+        bool became_satisfied = false;
+        {
+            ScopedProfileTimer timer(profiling_enabled_, &stats_.profile.true_propagation_seconds);
+            became_satisfied = apply_add_seed(sample,
                            &state,
                            seed,
                            &activated_nodes,
                            &affected_gates,
-                           &state_changed)) {
+                           &state_changed);
+        }
+        if (became_satisfied) {
             ++satisfied_count_;
         }
         if (!state_changed) {
@@ -1770,11 +1821,17 @@ void RTWCollection::add_seed(NodeId seed) {
                 accumulate_gain_delta(candidate, -1);
             }
             if (!state.sample_satisfied) {
-                const std::vector<NodeId> prioritized_candidates =
-                    build_local_candidate_priority_set(sample, activated_nodes, affected_gates);
+                std::vector<NodeId> prioritized_candidates;
+                {
+                    ScopedProfileTimer timer(profiling_enabled_, &stats_.profile.local_candidates_seconds);
+                    prioritized_candidates = build_local_candidate_priority_set(sample, activated_nodes, affected_gates);
+                }
                 std::vector<NodeId> new_satisfying_candidates;
-                batch_recomputations += compute_singleton_satisfying_candidates(
-                    sample, state, &new_satisfying_candidates, &prioritized_candidates);
+                {
+                    ScopedProfileTimer timer(profiling_enabled_, &stats_.profile.candidate_propagation_seconds);
+                    batch_recomputations += compute_singleton_satisfying_candidates(
+                        sample, state, &new_satisfying_candidates, &prioritized_candidates);
+                }
                 for (NodeId candidate : new_satisfying_candidates) {
                     accumulate_gain_delta(candidate, 1);
                 }
@@ -1792,11 +1849,13 @@ void RTWCollection::add_seed(NodeId seed) {
             std::max(stats_.max_dirty_candidates_per_seed, static_cast<Count>(gain_delta_nodes.size()));
         stats_.gain_cache_update_recomputations += batch_recomputations;
         const auto t0 = std::chrono::steady_clock::now();
+        ScopedProfileTimer writeback_timer(profiling_enabled_, &stats_.profile.gain_writeback_seconds);
         for (NodeId candidate : gain_delta_nodes) {
             auto it = gain_delta.find(candidate);
             if (it == gain_delta.end() || it->second == 0) {
                 continue;
             }
+            ++stats_.gain_changed_candidates;
             const long long old_gain = static_cast<long long>(cached_marginal_gain_[candidate]);
             const long long new_gain = old_gain + it->second;
             if (new_gain < 0) {
@@ -2188,6 +2247,7 @@ void RTWCollection::reset_runtime_stats() {
     const Count sample_count = stats_.sample_count;
     const Count occurrence_index_entries = stats_.occurrence_index_entries;
     stats_ = RTWCollectionStats{};
+    stats_.profile.enabled = profiling_enabled_;
     stats_.sample_count = occurrence_ready_ ? sample_count : static_cast<Count>(samples_.size());
     stats_.occurrence_index_entries = occurrence_index_entries;
 }

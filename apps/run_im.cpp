@@ -17,6 +17,7 @@
 
 #include "htc/baselines.hpp"
 #include "htc/im.hpp"
+#include "htc/im_diagnostics.hpp"
 #include "htc/io.hpp"
 #include "htc/runtime_clock.hpp"
 #include "htc/types.hpp"
@@ -195,11 +196,13 @@ void print_usage() {
               << "  --no-final-compare\n"
               << "  --use-trivial-upper-bound\n"
               << "  --use-minb-ablation\n"
+              << "  --profile-rtw (optional detailed RTW timing; default: off)\n"
               << "  --output <path> (default: auto path under ./result)\n"
               << "  (human-readable metrics will also be appended to *.readable.txt)\n";
 }
 
 void print_result(std::ostream& out, const std::string& method, const htc::IMResult& result) {
+    out << std::setprecision(17);
     out << "method=" << method << "\n";
     out << "seeds=";
     for (std::size_t i = 0; i < result.seeds.size(); ++i) {
@@ -252,14 +255,17 @@ void print_result(std::ostream& out, const std::string& method, const htc::IMRes
     out << "rtw_validation_samples_s_plus=" << result.rtw_validation_samples_s_plus << "\n";
     out << "rr_samples=" << result.rr_samples << "\n";
     out << "eval_samples=" << result.eval_samples << "\n";
+    htc::write_mc_statistics_text(out, result.eval_statistics, "eval");
     out << "upper_bound_B=" << result.upper_bound_B << "\n";
     out << "certificate_alpha=" << result.certificate_alpha << "\n";
+    htc::write_im_diagnostics_text(out, result);
     out << "empirical_influence=" << result.empirical_influence << "\n";
     out << "time_opimc_seconds=" << result.time_opimc_seconds << "\n";
     out << "time_sampling_seconds=" << result.time_sampling_seconds << "\n";
     out << "time_greedy_seconds=" << result.time_greedy_seconds << "\n";
     out << "time_compare_seconds=" << result.time_compare_seconds << "\n";
     out << "time_total_seconds=" << result.time_total_seconds << "\n";
+    out << "time_final_evaluation_seconds=" << result.time_final_evaluation_seconds << "\n";
     out << "peak_rss_kb=" << result.peak_rss_kb << "\n";
     out << "seconds=" << result.seconds << "\n";
 }
@@ -301,6 +307,7 @@ void print_config(std::ostream& out, const htc::IMConfig& config) {
     out << "use_trivial_upper_bound="
         << (config.use_trivial_upper_bound ? "true" : "false") << "\n";
     out << "use_min_b_ablation=" << (config.use_min_b_ablation ? "true" : "false") << "\n";
+    out << "profile_rtw_config=" << (config.profile_rtw ? "true" : "false") << "\n";
 }
 
 void append_readable_result(const std::string& readable_output_path,
@@ -436,6 +443,7 @@ int main(int argc, char** argv) {
         }
         config.use_trivial_upper_bound = has_arg(args, "--use-trivial-upper-bound");
         config.use_min_b_ablation = has_arg(args, "--use-minb-ablation");
+        config.profile_rtw = has_arg(args, "--profile-rtw");
         if (config.use_trivial_upper_bound && config.use_min_b_ablation) {
             throw std::invalid_argument(
                 "cannot pass both --use-trivial-upper-bound and --use-minb-ablation");

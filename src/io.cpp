@@ -1,7 +1,9 @@
 #include "htc/io.hpp"
+#include "htc/im_diagnostics.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -218,6 +220,31 @@ void write_node_array(std::ostream& out, const std::vector<NodeId>& nodes) {
     out << ']';
 }
 
+void write_optional_metric_value(std::ostream& out,
+                                 const std::optional<long double>& value,
+                                 const char* unavailable) {
+    if (value.has_value() && std::isfinite(value.value())) {
+        out << value.value();
+    } else {
+        out << unavailable;
+    }
+}
+
+void write_mc_statistics_json(std::ostream& out,
+                              const MCStatistics& statistics,
+                              const char* prefix) {
+    out << ",\"" << prefix << "_statistics_available\":"
+        << (statistics.available() ? "true" : "false");
+    const auto metric = [&](const char* suffix, const std::optional<long double>& value) {
+        out << ",\"" << prefix << suffix << "\":";
+        write_optional_metric_value(out, value, "null");
+    };
+    metric("_spread_sample_variance", statistics.spread_sample_variance);
+    metric("_spread_sample_stddev", statistics.spread_sample_stddev);
+    metric("_mean_standard_error", statistics.mean_standard_error);
+    metric("_mean_relative_standard_error", statistics.mean_relative_standard_error);
+}
+
 std::ofstream open_jsonl_append_stream(const std::string& path) {
     const std::filesystem::path output_path(path);
     if (output_path.empty()) {
@@ -238,6 +265,22 @@ std::ofstream open_jsonl_append_stream(const std::string& path) {
 }
 
 }  // namespace
+
+void write_mc_statistics_text(std::ostream& out,
+                              const MCStatistics& statistics,
+                              const char* prefix) {
+    out << prefix << "_statistics_available=" << (statistics.available() ? "true" : "false")
+        << '\n';
+    const auto metric = [&](const char* suffix, const std::optional<long double>& value) {
+        out << prefix << suffix << '=';
+        write_optional_metric_value(out, value, "NA");
+        out << '\n';
+    };
+    metric("_spread_sample_variance", statistics.spread_sample_variance);
+    metric("_spread_sample_stddev", statistics.spread_sample_stddev);
+    metric("_mean_standard_error", statistics.mean_standard_error);
+    metric("_mean_relative_standard_error", statistics.mean_relative_standard_error);
+}
 
 HybridHypergraph load_hybrid_hypergraph_from_dir(const std::string& dir) {
     const std::filesystem::path base(dir);
@@ -476,6 +519,40 @@ void append_ie_result_jsonl(const std::string& path,
     out << ",\"samples\":" << result.samples;
     out << ",\"satisfied\":" << result.satisfied;
     out << ",\"seconds\":" << result.seconds;
+    out << ",\"mc_samples\":" << result.mc_statistics.samples;
+    write_mc_statistics_json(out, result.mc_statistics, "mc");
+    if (result.rsa.has_value()) {
+        const auto& rsa = result.rsa.value();
+        out << ",\"stopping_rule\":\"rsa-2017\",\"target_met\":true";
+        out << ",\"rsa_mode\":";
+        write_json_string(out, rsa.mode);
+        out << ",\"rsa_lower_bound\":" << rsa.lower_bound;
+        out << ",\"rsa_upper_bound\":" << rsa.upper_bound;
+        out << ",\"rsa_main_seed\":" << rsa.main_seed;
+        out << ",\"rsa_variance_seed\":" << rsa.variance_seed;
+        out << ",\"rsa_pilot_samples\":" << rsa.pilot_samples;
+        out << ",\"rsa_variance_samples\":" << rsa.variance_samples;
+        out << ",\"rsa_variance_pairs\":" << rsa.variance_pairs;
+        out << ",\"rsa_estimation_samples\":" << rsa.estimation_samples;
+        out << ",\"rsa_reused_samples\":" << rsa.reused_samples;
+        out << ",\"rsa_replay_samples\":" << rsa.replay_samples;
+        out << ",\"rsa_variance_pairs_target\":" << rsa.variance_pairs_target;
+        out << ",\"rsa_estimation_samples_target\":" << rsa.estimation_samples_target;
+        out << ",\"rsa_stopping_threshold\":" << rsa.stopping_threshold;
+        out << ",\"rsa_budget_threshold\":" << rsa.budget_threshold;
+        out << ",\"rsa_upsilon2\":" << rsa.upsilon2;
+        const auto optional_metric = [&](const char* name,
+                                          const std::optional<long double>& value) {
+            out << ",\"" << name << "\":";
+            if (value.has_value() && std::isfinite(value.value())) {
+                out << value.value();
+            } else {
+                out << "null";
+            }
+        };
+        optional_metric("rsa_pilot_estimate", rsa.pilot_estimate);
+        optional_metric("rsa_paired_variance", rsa.paired_variance);
+    }
     out << "}\n";
 }
 
@@ -511,6 +588,7 @@ void append_im_result_jsonl(const std::string& path,
     out << ",\"use_progress_tiebreak\":" << (config.use_progress_tiebreak ? "true" : "false");
     out << ",\"use_final_compare\":" << (config.use_final_compare ? "true" : "false");
     out << ",\"use_min_b_ablation\":" << (config.use_min_b_ablation ? "true" : "false");
+    out << ",\"profile_rtw_config\":" << (config.profile_rtw ? "true" : "false");
     out << ",\"seeds\":";
     write_node_array(out, result.seeds);
     out << ",\"rtw_satisfied_samples\":" << result.rtw_satisfied_samples;
@@ -558,14 +636,17 @@ void append_im_result_jsonl(const std::string& path,
         << result.rtw_validation_samples_s_plus;
     out << ",\"rr_samples\":" << result.rr_samples;
     out << ",\"eval_samples\":" << result.eval_samples;
+    write_mc_statistics_json(out, result.eval_statistics, "eval");
     out << ",\"upper_bound_B\":" << result.upper_bound_B;
     out << ",\"certificate_alpha\":" << result.certificate_alpha;
+    write_im_diagnostics_json(out, result);
     out << ",\"empirical_influence\":" << result.empirical_influence;
     out << ",\"time_opimc_seconds\":" << result.time_opimc_seconds;
     out << ",\"time_sampling_seconds\":" << result.time_sampling_seconds;
     out << ",\"time_greedy_seconds\":" << result.time_greedy_seconds;
     out << ",\"time_compare_seconds\":" << result.time_compare_seconds;
     out << ",\"time_total_seconds\":" << result.time_total_seconds;
+    out << ",\"time_final_evaluation_seconds\":" << result.time_final_evaluation_seconds;
     out << ",\"peak_rss_kb\":" << result.peak_rss_kb;
     out << ",\"seconds\":" << result.seconds;
     out << "}\n";

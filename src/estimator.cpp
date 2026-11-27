@@ -12,8 +12,10 @@
 #include "htc/cascade.hpp"
 #include "htc/ic.hpp"
 #include "htc/random.hpp"
+#include "htc/rsa.hpp"
 #include "htc/runtime_clock.hpp"
 #include "htc/rtw.hpp"
+#include "htc/statistics.hpp"
 
 namespace htc {
 namespace {
@@ -589,12 +591,15 @@ IEResult MCEstimator::estimate(const std::vector<NodeId>& seeds,
 
     Random random(seed);
     double total = 0.0;
+    OnlineStatistics statistics;
     Count next_progress_percent = kIEMCProgressStepPercent;
     Count next_progress_threshold =
         progress_satisfied_threshold(simulations, next_progress_percent);
     for (Count i = 0; i < simulations; ++i) {
-        total += static_cast<double>(
-            HTCCascadeSimulator::simulate_spread(graph_, seeds, &random, "MC estimator"));
+        const NodeId spread =
+            HTCCascadeSimulator::simulate_spread(graph_, seeds, &random, "MC estimator");
+        total += static_cast<double>(spread);
+        statistics.add(static_cast<long double>(spread));
         const Count completed = i + 1U;
         while (next_progress_percent <= 100U && completed >= next_progress_threshold) {
             log_mc_htc_progress(
@@ -621,7 +626,100 @@ IEResult MCEstimator::estimate(const std::vector<NodeId>& seeds,
     result.samples = simulations;
     result.satisfied = 0;
     result.estimate = total / static_cast<double>(simulations);
+    result.mc_statistics = statistics.summarize();
     result.seconds = elapsed_seconds;
+    return result;
+}
+
+IEResult MCEstimator::estimate_adaptive(const std::vector<NodeId>& seeds,
+                                       const IEConfig& config) const {
+    validate_seed_set(graph_, seeds);
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::uint64_t variance_seed = config.seed + 0x9e3779b97f4a7c15ULL;
+    variance_seed = (variance_seed ^ (variance_seed >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    variance_seed = (variance_seed ^ (variance_seed >> 27U)) * 0x94d049bb133111ebULL;
+    variance_seed ^= variance_seed >> 31U;
+    if (variance_seed == config.seed) {
+        variance_seed ^= 0x9e3779b97f4a7c15ULL;
+    }
+    Random main_random(config.seed);
+    const Random initial_main_random = main_random;
+    Random variance_random(variance_seed);
+    RSAConfig rsa_config;
+    rsa_config.lower_bound = static_cast<long double>(seeds.size());
+    rsa_config.upper_bound = seeds.empty() ? 0.0L : static_cast<long double>(graph_.num_nodes());
+    rsa_config.epsilon = static_cast<long double>(config.epsilon);
+    rsa_config.delta = static_cast<long double>(config.delta);
+
+    std::cout << "[ie:mc-htc-adaptive] started: stopping_rule=rsa-2017"
+              << ", epsilon=" << config.epsilon << ", delta=" << config.delta
+              << ", lower_bound=" << rsa_config.lower_bound
+              << ", upper_bound=" << rsa_config.upper_bound
+              << ", main_seed=" << config.seed << ", variance_seed=" << variance_seed
+              << ", phase_progress_step=5%"
+              << ", total_elapsed_s=" << runtime_elapsed_seconds() << std::endl;
+
+    std::string phase;
+    auto phase_started = t0;
+    long double phase_offset = 0.0L;
+    const RSAMeanResult rsa_result = estimate_rsa(
+        rsa_config,
+        [&]() {
+            return static_cast<long double>(HTCCascadeSimulator::simulate_spread(
+                graph_, seeds, &main_random, "RSA main stream"));
+        },
+        [&]() {
+            return static_cast<long double>(HTCCascadeSimulator::simulate_spread(
+                graph_, seeds, &variance_random, "RSA variance stream"));
+        },
+        [&]() { main_random = initial_main_random; },
+        [&](const RSAProgress& progress) {
+            const auto now = std::chrono::steady_clock::now();
+            if (phase != progress.phase) {
+                phase = progress.phase;
+                phase_started = now;
+                phase_offset = progress.completed;
+            }
+            const double phase_seconds = std::chrono::duration<double>(now - phase_started).count();
+            const long double fraction = progress.target > 0.0L
+                ? std::min(1.0L, progress.completed / progress.target) : 1.0L;
+            std::cout << "[ie:mc-htc-adaptive] phase=" << progress.phase
+                      << ", progress=" << progress.completed << "/" << progress.target
+                      << " (" << 100.0L * fraction << "%)"
+                      << ", unit=" << progress.unit
+                      << ", total_samples=" << progress.samples
+                      << ", estimate_so_far=" << progress.estimate
+                      << ", phase_elapsed_s=" << phase_seconds;
+            if (progress.unit == "sample_pairs" || progress.unit == "main_samples") {
+                const long double completed_work = progress.completed - phase_offset;
+                if (completed_work > 0.0L && phase_seconds > 0.0) {
+                    const long double eta = static_cast<long double>(phase_seconds) *
+                        std::max(0.0L, progress.target - progress.completed) / completed_work;
+                    std::cout << ", eta_s=" << eta;
+                }
+            }
+            std::cout << ", elapsed_s=" << std::chrono::duration<double>(now - t0).count()
+                      << ", total_elapsed_s=" << runtime_elapsed_seconds() << std::endl;
+        });
+
+    IEResult result;
+    result.method = "mc-htc-adaptive";
+    result.estimate = static_cast<double>(rsa_result.estimate);
+    result.samples = rsa_result.samples;
+    result.mc_statistics = rsa_result.statistics;
+    result.rsa = rsa_result.diagnostics;
+    result.rsa->main_seed = config.seed;
+    result.rsa->variance_seed = variance_seed;
+    result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "[ie:mc-htc-adaptive] done: mode=" << result.rsa->mode
+              << ", total_samples=" << result.samples
+              << ", estimation_samples=" << result.rsa->estimation_samples
+              << ", reused_samples=" << result.rsa->reused_samples
+              << ", replay_samples=" << result.rsa->replay_samples
+              << ", estimate=" << result.estimate
+              << ", elapsed_s=" << result.seconds
+              << ", total_elapsed_s=" << runtime_elapsed_seconds() << std::endl;
     return result;
 }
 

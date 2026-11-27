@@ -16,7 +16,9 @@
 #include "htc/cascade.hpp"
 #include "htc/estimator.hpp"
 #include "htc/ic.hpp"
+#include "htc/profiling.hpp"
 #include "htc/runtime_clock.hpp"
+#include "htc/statistics.hpp"
 
 namespace htc {
 namespace {
@@ -104,6 +106,125 @@ Count compute_auto_theta(NodeId n,
     return ceil_to_count(theta);
 }
 
+void append_profiled_sample(const RTWSampler& sampler, Random& random, RTWStats& stats,
+                            RTWCollection& collection, RTWProfile& profile) {
+    RTWSample sample;
+    {
+        ScopedProfileTimer timer(profile.enabled, &profile.witness_generation_seconds);
+        sample = sampler.sample(random);
+    }
+    stats.add_sample(sample);
+    {
+        ScopedProfileTimer timer(profile.enabled, &profile.sample_ingestion_seconds);
+        collection.add_sample(std::move(sample));
+    }
+}
+
+void initialize_profiled_collection(NodeId n, RTWCollection& collection, RTWProfile& profile) {
+    {
+        ScopedProfileTimer timer(profile.enabled, &profile.occurrence_index_seconds);
+        collection.build_global_occurrence_index(n);
+    }
+    {
+        ScopedProfileTimer timer(profile.enabled, &profile.state_initialization_seconds);
+        collection.initialize_incremental_state();
+    }
+    collection.initialize_gain_cache();
+}
+
+void fill_structure_and_profile(IMResult& result, const RTWStats& samples,
+                                 const RTWCollectionStats& collection, const RTWProfile& sampling) {
+    result.rtw_representation_version = "compressed_hyperedge_counters_v1";
+    result.rtw_total_compressed_hyperedges = samples.total_compressed_hyperedges;
+    result.rtw_total_member_incidences = samples.total_member_incidences;
+    result.rtw_total_stored_structure_units = samples.total_stored_structure_units;
+    result.rtw_avg_compressed_hyperedges = samples.avg_compressed_hyperedges();
+    result.rtw_avg_member_incidences = samples.avg_member_incidences();
+    result.rtw_avg_stored_structure_units = samples.avg_stored_structure_units();
+    result.rtw_gain_changed_candidates = collection.gain_changed_candidates;
+    result.rtw_profile = collection.profile;
+    result.rtw_profile.witness_generation_seconds = sampling.witness_generation_seconds;
+    result.rtw_profile.sample_ingestion_seconds = sampling.sample_ingestion_seconds;
+    result.rtw_profile.occurrence_index_seconds = sampling.occurrence_index_seconds;
+    result.rtw_profile.state_initialization_seconds = sampling.state_initialization_seconds;
+}
+
+void record_training(RTWCandidateDiagnostics& candidate, const std::vector<NodeId>& seeds,
+                      const char* source, std::optional<Count> satisfied, Count theta, NodeId n) {
+    candidate.seeds = seeds;
+    candidate.source = seeds.empty() ? "not_generated" : source;
+    candidate.training_satisfied = satisfied;
+    if (satisfied.has_value()) {
+        candidate.training_estimate = static_cast<double>(n) * static_cast<double>(*satisfied) /
+                                      static_cast<double>(theta);
+    }
+}
+
+void record_validation(RTWCandidateDiagnostics& candidate, const IEResult& value,
+                        double epsilon, double delta, std::uint64_t seed) {
+    candidate.validation = {true, value.estimate, value.samples, value.satisfied, epsilon, delta, seed};
+}
+
+void set_certificate(IMResult& result, const IMConfig& config, const OPIMProxyResult& proxy,
+                      NodeId n, Budget k, bool practical) {
+    result.certificate_source = "unavailable";
+    result.upper_bound_B_source = config.use_trivial_upper_bound ? "trivial_n" :
+                                  config.use_min_b_ablation ? "ablation_k" : "opim_c_empirical_bound_min";
+    result.opimc_confidence_upper_bound = proxy.confidence_upper_bound;
+    result.opimc_converged = proxy.converged;
+    const double effective_epsilon = config.use_trivial_upper_bound ? config.epsilon : config.lambda * config.epsilon;
+    if (!practical && !config.use_min_b_ablation) {
+        result.certificate_legacy_estimate = std::max(0.0,
+            result.rtw_sample_estimate / result.upper_bound_B - effective_epsilon * 0.5);
+    }
+    if (config.use_min_b_ablation) {
+        result.certificate_status = "min_b_ablation";
+        return;
+    }
+    result.certificate_upper_bound = config.use_trivial_upper_bound
+                                       ? std::optional<double>(static_cast<double>(n))
+                                       : proxy.confidence_upper_bound;
+    if (!result.certificate_upper_bound.has_value() ||
+        !std::isfinite(*result.certificate_upper_bound) || *result.certificate_upper_bound <= 0.0) {
+        result.certificate_status = "upper_confidence_bound_unavailable";
+        return;
+    }
+    if (!config.use_trivial_upper_bound &&
+        (!proxy.converged || (1.0 - 1.0 / std::exp(1.0)) <= (1.0 - config.lambda) * config.epsilon)) {
+        result.certificate_status = "opim_guarantee_not_verified";
+        return;
+    }
+    const double bound = *result.certificate_upper_bound;
+    double estimate = result.rtw_sample_estimate;
+    double penalty = effective_epsilon * 0.5;
+    if (practical) {
+        const auto& validation = result.rtw_selected_candidate == "s_plus"
+                                     ? result.rtw_candidate_s_plus.validation
+                                     : result.rtw_candidate_s_prime.validation;
+        if (!validation.available || validation.samples == 0U) {
+            result.certificate_status = "independent_validation_unavailable";
+            return;
+        }
+        estimate = validation.estimate;
+        penalty = validation.epsilon;
+        result.certificate_source = "independent_rtw_validation_with_opim_confidence_bound";
+    } else {
+        const double rtw_delta = config.use_trivial_upper_bound ? config.delta : config.delta / 2.0;
+        result.certificate_required_rtw_samples = compute_auto_theta(n, k, effective_epsilon, rtw_delta, bound);
+        if (result.rtw_total_samples < result.certificate_required_rtw_samples) {
+            result.certificate_status = "insufficient_training_budget";
+            return;
+        }
+        result.certificate_source = config.use_trivial_upper_bound
+            ? "uniform_rtw_hoeffding_with_trivial_n" : "uniform_rtw_hoeffding_with_opim_confidence_bound";
+    }
+    result.certificate_alpha = std::min(1.0, std::max(0.0, estimate / bound - penalty));
+    result.certificate_influence_lower_bound = result.certificate_alpha * bound;
+    result.certificate_delta = config.delta;
+    result.certificate_available = true;
+    result.certificate_status = result.certificate_alpha == 0.0 ? "available_zero" : "available";
+}
+
 std::vector<Count> build_sampling_progress_checkpoints(Count total_samples,
                                                        Count percent_step) {
     std::vector<Count> checkpoints;
@@ -176,7 +297,8 @@ double estimate_htc_influence(const HybridHypergraph& graph,
                               const std::vector<NodeId>& seeds,
                               Count simulations,
                               std::uint64_t seed,
-                              const char* method_tag) {
+                              const char* method_tag,
+                              MCStatistics& statistics) {
     if (simulations == 0U) {
         throw std::invalid_argument("IMConfig.mc_simulations must be > 0");
     }
@@ -194,9 +316,12 @@ double estimate_htc_influence(const HybridHypergraph& graph,
 
     Random random(seed);
     double total = 0.0;
+    OnlineStatistics moments;
     for (Count i = 0U; i < simulations; ++i) {
-        total += static_cast<double>(
-            HTCCascadeSimulator::simulate_spread(graph, seeds, &random, "RTWGreedy final MC"));
+        const NodeId spread =
+            HTCCascadeSimulator::simulate_spread(graph, seeds, &random, "RTWGreedy final MC");
+        total += static_cast<double>(spread);
+        moments.add(static_cast<long double>(spread));
         const Count completed = i + 1U;
         while (next_checkpoint < checkpoints.size() &&
                completed >= checkpoints[next_checkpoint]) {
@@ -225,6 +350,7 @@ double estimate_htc_influence(const HybridHypergraph& graph,
               << ", elapsed_s=" << elapsed_seconds(t0, SteadyClock::now())
               << ", total_elapsed_s=" << runtime_elapsed_seconds()
               << std::endl;
+    statistics = moments.summarize();
     return total / static_cast<double>(simulations);
 }
 
@@ -319,6 +445,9 @@ IMResult RTWGreedy::run(const IMConfig& config) const {
     Random random(config.seed + 1U);
     RTWSampler sampler(graph_);
     RTWCollection collection;
+    collection.set_profiling(config.profile_rtw);
+    RTWProfile sampling_profile;
+    sampling_profile.enabled = config.profile_rtw;
     RTWStats rtw_stats;
     const std::vector<Count> sampling_checkpoints =
         build_sampling_progress_checkpoints(theta, config.rtw_sampling_progress_percent);
@@ -331,9 +460,7 @@ IMResult RTWGreedy::run(const IMConfig& config) const {
                   << ", total_elapsed_s=" << runtime_elapsed_seconds() << std::endl;
     }
     for (Count i = 0U; i < theta; ++i) {
-        RTWSample sample = sampler.sample(random);
-        rtw_stats.add_sample(sample);
-        collection.add_sample(std::move(sample));
+        append_profiled_sample(sampler, random, rtw_stats, collection, sampling_profile);
         const Count completed = i + 1U;
         while (next_sampling_checkpoint < sampling_checkpoints.size() &&
                completed >= sampling_checkpoints[next_sampling_checkpoint]) {
@@ -347,9 +474,7 @@ IMResult RTWGreedy::run(const IMConfig& config) const {
             ++next_sampling_checkpoint;
         }
     }
-    collection.build_global_occurrence_index(n);
-    collection.initialize_incremental_state();
-    collection.initialize_gain_cache();
+    initialize_profiled_collection(n, collection, sampling_profile);
     const auto t_sampling_end = SteadyClock::now();
     const double time_sampling_seconds = elapsed_seconds(t_sampling_begin, t_sampling_end);
 
@@ -364,11 +489,15 @@ IMResult RTWGreedy::run(const IMConfig& config) const {
     const auto t_compare_begin = SteadyClock::now();
     std::vector<NodeId> selected = s_star;
     Count selected_satisfied = satisfied_star;
+    std::optional<Count> satisfied_plus_train;
+    bool selected_plus = false;
     if (config.use_final_compare && !proxy_result.seeds.empty()) {
         const Count satisfied_plus = collection.evaluate_seed_set_with_index(proxy_result.seeds);
+        satisfied_plus_train = satisfied_plus;
         if (satisfied_plus > selected_satisfied) {
             selected = proxy_result.seeds;
             selected_satisfied = satisfied_plus;
+            selected_plus = true;
         }
     }
     const auto t_compare_end = SteadyClock::now();
@@ -419,26 +548,27 @@ IMResult RTWGreedy::run(const IMConfig& config) const {
     result.time_sampling_seconds = time_sampling_seconds;
     result.time_greedy_seconds = time_greedy_seconds;
     result.time_compare_seconds = time_compare_seconds;
-    if (!config.use_min_b_ablation) {
-        const double certificate_epsilon =
-            config.use_trivial_upper_bound ? config.epsilon : (config.lambda * config.epsilon);
-        const double alpha = rtw_sample_estimate / upper_bound_b -
-                             (certificate_epsilon * 0.5);
-        result.certificate_alpha = std::max(0.0, alpha);
-    } else {
-        result.certificate_alpha = 0.0;
-    }
+    fill_structure_and_profile(result, rtw_stats, collection_stats, sampling_profile);
+    record_training(result.rtw_candidate_s_prime, s_star, "rtw_training_greedy", satisfied_star, theta, n);
+    record_training(result.rtw_candidate_s_plus, proxy_result.seeds, "upper_relaxed_opim_c", satisfied_plus_train, theta, n);
+    result.rtw_selected_candidate = selected_plus ? "s_plus" : "s_prime";
+    result.rtw_training_random_seed = config.seed + 1U;
+    set_certificate(result, config, proxy_result, n, steps, false);
 
     const auto t_total_end = SteadyClock::now();
     result.time_total_seconds = elapsed_seconds(t_total_begin, t_total_end);
     result.seconds = result.time_total_seconds;
     result.peak_rss_kb = current_peak_rss_kb();
+    const auto t_eval = SteadyClock::now();
     result.empirical_influence =
         estimate_htc_influence(graph_,
                                result.seeds,
                                config.mc_simulations,
                                config.seed + 1001U,
-                               "rtw-greedy");
+                               "rtw-greedy",
+                               result.eval_statistics);
+    result.eval_samples = result.eval_statistics.samples;
+    result.time_final_evaluation_seconds = elapsed_seconds(t_eval, SteadyClock::now());
     result.empirical_over_B =
         (upper_bound_b > 0.0) ? (result.empirical_influence / upper_bound_b) : 0.0;
     return result;
@@ -511,6 +641,9 @@ IMResult RTWGreedy::run_practical(const IMConfig& config) const {
     Random random(config.seed + 1U);
     RTWSampler sampler(graph_);
     RTWCollection collection;
+    collection.set_profiling(config.profile_rtw);
+    RTWProfile sampling_profile;
+    sampling_profile.enabled = config.profile_rtw;
     RTWStats rtw_stats;
     const std::vector<Count> sampling_checkpoints =
         build_sampling_progress_checkpoints(theta0, config.rtw_sampling_progress_percent);
@@ -522,9 +655,7 @@ IMResult RTWGreedy::run_practical(const IMConfig& config) const {
                   << ", total_elapsed_s=" << runtime_elapsed_seconds() << std::endl;
     }
     for (Count i = 0U; i < theta0; ++i) {
-        RTWSample sample = sampler.sample(random);
-        rtw_stats.add_sample(sample);
-        collection.add_sample(std::move(sample));
+        append_profiled_sample(sampler, random, rtw_stats, collection, sampling_profile);
         const Count completed = i + 1U;
         while (next_sampling_checkpoint < sampling_checkpoints.size() &&
                completed >= sampling_checkpoints[next_sampling_checkpoint]) {
@@ -538,9 +669,7 @@ IMResult RTWGreedy::run_practical(const IMConfig& config) const {
             ++next_sampling_checkpoint;
         }
     }
-    collection.build_global_occurrence_index(n);
-    collection.initialize_incremental_state();
-    collection.initialize_gain_cache();
+    initialize_profiled_collection(n, collection, sampling_profile);
     const auto t_sampling_end = SteadyClock::now();
     const double time_sampling_seconds = elapsed_seconds(t_sampling_begin, t_sampling_end);
 
@@ -635,7 +764,16 @@ IMResult RTWGreedy::run_practical(const IMConfig& config) const {
     result.rr_samples = proxy_result.rr_samples;
     result.eval_samples = config.mc_simulations;
     result.upper_bound_B = upper_bound_b;
-    result.certificate_alpha = 0.0;
+    fill_structure_and_profile(result, rtw_stats, collection_stats, sampling_profile);
+    record_training(result.rtw_candidate_s_prime, s_prime, "rtw_training_greedy", satisfied_prime_train, theta0, n);
+    const bool selected_plus = val_plus.estimate > val_prime.estimate;
+    record_training(result.rtw_candidate_s_plus, proxy_result.seeds, "upper_relaxed_opim_c",
+                    selected_plus ? std::optional<Count>(selected_satisfied_train) : std::nullopt, theta0, n);
+    record_validation(result.rtw_candidate_s_prime, val_prime, eta, validation_delta, config.seed + 2001U);
+    record_validation(result.rtw_candidate_s_plus, val_plus, eta, validation_delta, config.seed + 3001U);
+    result.rtw_selected_candidate = selected_plus ? "s_plus" : "s_prime";
+    result.rtw_training_random_seed = config.seed + 1U;
+    set_certificate(result, config, proxy_result, n, steps, true);
     result.time_opimc_seconds = time_opimc_seconds;
     result.time_sampling_seconds = time_sampling_seconds;
     result.time_greedy_seconds = time_greedy_seconds;
@@ -645,12 +783,16 @@ IMResult RTWGreedy::run_practical(const IMConfig& config) const {
     result.time_total_seconds = elapsed_seconds(t_total_begin, t_total_end);
     result.seconds = result.time_total_seconds;
     result.peak_rss_kb = current_peak_rss_kb();
+    const auto t_eval = SteadyClock::now();
     result.empirical_influence =
         estimate_htc_influence(graph_,
                                result.seeds,
                                config.mc_simulations,
                                config.seed + 1001U,
-                               "rtw-greedy-p");
+                               "rtw-greedy-p",
+                               result.eval_statistics);
+    result.eval_samples = result.eval_statistics.samples;
+    result.time_final_evaluation_seconds = elapsed_seconds(t_eval, SteadyClock::now());
     result.empirical_over_B =
         (upper_bound_b > 0.0) ? (result.empirical_influence / upper_bound_b) : 0.0;
     return result;

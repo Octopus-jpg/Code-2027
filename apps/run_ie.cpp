@@ -1,10 +1,12 @@
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -149,12 +151,13 @@ std::string build_default_output_path(const std::string& data_dir,
 
 void print_usage() {
     std::cout << "Usage:\n"
-              << "  htc_ie --data <dir> (--seeds <csv> | --seeds-file <path>) --method <rtw-est|rtw-fixed|mc-htc|ur-ie> [options]\n"
+              << "  htc_ie --data <dir> (--seeds <csv> | --seeds-file <path>) --method <rtw-est|rtw-fixed|mc-htc|mc-htc-adaptive|ur-ie> [options]\n"
               << "Options:\n"
               << "  --epsilon <double>\n"
               << "  --delta <double>\n"
               << "  --fixed-samples <int> (rtw-fixed: 0 auto-computes from epsilon/delta)\n"
-              << "  --mc-simulations <int> (ignored by mc-htc; mc-htc auto-computes from epsilon/delta)\n"
+              << "  --mc-simulations <int> (ignored by mc-htc and mc-htc-adaptive; both use epsilon/delta)\n"
+              << "  mc-htc-adaptive: RSA uses independent full forward cascades; samples includes all phases.\n"
               << "  --seed <int>\n"
               << "  --seeds-file <path>\n"
               << "  --edges-file <path> (default: <data>/edges.txt)\n"
@@ -165,11 +168,47 @@ void print_usage() {
 }
 
 void print_result(std::ostream& out, const htc::IEResult& result) {
+    out << std::setprecision(17);
     out << "method=" << result.method << "\n";
     out << "estimate=" << result.estimate << "\n";
     out << "samples=" << result.samples << "\n";
     out << "satisfied=" << result.satisfied << "\n";
     out << "seconds=" << result.seconds << "\n";
+    out << "mc_samples=" << result.mc_statistics.samples << "\n";
+    htc::write_mc_statistics_text(out, result.mc_statistics, "mc");
+    if (result.rsa.has_value()) {
+        const auto& rsa = result.rsa.value();
+        out << "stopping_rule=rsa-2017\n";
+        out << "target_met=true\n";
+        out << "rsa_mode=" << rsa.mode << "\n";
+        out << "rsa_lower_bound=" << rsa.lower_bound << "\n";
+        out << "rsa_upper_bound=" << rsa.upper_bound << "\n";
+        out << "rsa_main_seed=" << rsa.main_seed << "\n";
+        out << "rsa_variance_seed=" << rsa.variance_seed << "\n";
+        out << "rsa_pilot_samples=" << rsa.pilot_samples << "\n";
+        out << "rsa_variance_samples=" << rsa.variance_samples << "\n";
+        out << "rsa_variance_pairs=" << rsa.variance_pairs << "\n";
+        out << "rsa_estimation_samples=" << rsa.estimation_samples << "\n";
+        out << "rsa_reused_samples=" << rsa.reused_samples << "\n";
+        out << "rsa_replay_samples=" << rsa.replay_samples << "\n";
+        out << "rsa_variance_pairs_target=" << rsa.variance_pairs_target << "\n";
+        out << "rsa_estimation_samples_target=" << rsa.estimation_samples_target << "\n";
+        out << "rsa_stopping_threshold=" << rsa.stopping_threshold << "\n";
+        out << "rsa_budget_threshold=" << rsa.budget_threshold << "\n";
+        out << "rsa_upsilon2=" << rsa.upsilon2 << "\n";
+        const auto optional_metric = [&](const char* name,
+                                          const std::optional<long double>& value) {
+            out << name << '=';
+            if (value.has_value() && std::isfinite(value.value())) {
+                out << value.value();
+            } else {
+                out << "NA";
+            }
+            out << '\n';
+        };
+        optional_metric("rsa_pilot_estimate", rsa.pilot_estimate);
+        optional_metric("rsa_paired_variance", rsa.paired_variance);
+    }
 }
 
 std::string derive_readable_output_path(const std::string& output_path) {
@@ -325,6 +364,9 @@ int main(int argc, char** argv) {
                       << "\n";
             htc::MCEstimator est(graph);
             result = est.estimate(seeds, config.mc_simulations, config.seed);
+        } else if (method == "mc-htc-adaptive") {
+            htc::MCEstimator est(graph);
+            result = est.estimate_adaptive(seeds, config);
         } else if (method == "ur-ie") {
             htc::URIEstimator est(graph);
             result = est.estimate_adaptive(seeds, config);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include "htc/graph.hpp"
@@ -58,6 +59,9 @@ struct OPIMProxyResult {
     std::vector<NodeId> seeds;
     double upper_bound = 0.0;
     Count rr_samples = 0;
+    // Separate from bound_min: the finite-iteration one-sided confidence bound.
+    std::optional<double> confidence_upper_bound;
+    bool converged = false;
 };
 
 class OPIMProxy {

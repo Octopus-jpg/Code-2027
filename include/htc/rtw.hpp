@@ -69,6 +69,8 @@ public:
     Count gate_count() const;
     Count gate_input_incidence_count() const;
     Count witness_size() const;
+    Count member_incidence_count() const;
+    Count stored_structure_units() const;
     void build_indices();
 
     RTWRange<NodeId> out_dep_targets(NodeId v) const;
@@ -101,6 +103,9 @@ struct RTWStats {
     Count total_gates = 0;
     Count total_gate_input_incidences = 0;
     Count total_witness_size = 0;
+    Count total_compressed_hyperedges = 0;
+    Count total_member_incidences = 0;
+    Count total_stored_structure_units = 0;
 
     void add_sample(const RTWSample& sample);
     double avg_formula_nodes() const;
@@ -108,6 +113,9 @@ struct RTWStats {
     double avg_gates() const;
     double avg_gate_input_incidences() const;
     double avg_witness_size() const;
+    double avg_compressed_hyperedges() const;
+    double avg_member_incidences() const;
+    double avg_stored_structure_units() const;
 };
 
 struct RTWCollectionStats {
@@ -125,6 +133,8 @@ struct RTWCollectionStats {
     Count fallback_sample_dirty_expansions = 0;
     double gain_cache_initialization_seconds = 0.0;
     double gain_cache_update_seconds = 0.0;
+    Count gain_changed_candidates = 0;
+    RTWProfile profile;
 
     double avg_dirty_candidates_per_seed() const;
     double avg_affected_samples_per_seed() const;
@@ -164,6 +174,7 @@ public:
     };
 
     void add_sample(RTWSample sample);
+    void set_profiling(bool enabled);
     Count size() const;
 
     void build_global_occurrence_index(NodeId num_nodes);
@@ -260,7 +271,8 @@ private:
                         std::vector<CandidateHeapEntry>,
                         CandidateHeapCompare>
         candidate_heap_;
-    RTWCollectionStats stats_;
+    mutable RTWCollectionStats stats_;
+    bool profiling_enabled_ = false;
     NodeId indexed_num_nodes_ = 0;
     Count satisfied_count_ = 0;
     bool occurrence_ready_ = false;

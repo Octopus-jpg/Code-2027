@@ -1,80 +1,54 @@
-# Anonymous code
+# Influence Estimation and Maximization under HTC
 
-Anonymous code for the paper **Effective and Scalable Algorithms for Influence Estimation and Maximization under Hypergraph Threshold Cascades**.
+Anonymous artifact for **Influence Estimation and Maximization under Hypergraph Threshold Cascades: A Reverse Sampling Approach**.
 
-The repository contains the implementation of HTC influence estimation (IE), influence maximization (IM), RTW-based algorithms, and baselines. A small BlogCatalog example dataset is included for smoke tests. Preprocessing scripts, plotting scripts, paper drafts, and large experiment outputs are intentionally excluded.
+This repository implements influence estimation (IE) and influence maximization (IM) under the Hypergraph Threshold Cascade (HTC) model. It provides RTW-based algorithms, comparison baselines, a BlogCatalog example, and [preprocessing tools](preprocessing/PREPROCESSING.md) for the seven main datasets. The preprocessing tools generate Base/High/XHigh hyperedge variants and uniform, exponential, and mixed-three thresholds.
 
 ## Build
 
+Use CMake 3.16 or newer and a C++17 compiler. From the repository root:
+
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build build -j4
 ```
 
-Main binaries:
+The main executables are `build/htc_ie` and `build/htc_im`. For small instances, `build/htc_exact` enumerates live-edge outcomes for exact expected influence, and `build/htc_saa` searches for an optimum over a fixed sample of live-edge worlds. Use `--help` for command options.
 
-```text
-build/htc_im    # influence maximization
-build/htc_ie    # influence estimation
+## Influence Estimation
+
+```bash
+./build/htc_ie \
+  --data data/BlogCatalog \
+  --hyperedge-thresholds-file data/BlogCatalog/hyperedge_thresholds_uniform.txt \
+  --method rtw-est \
+  --seeds-file data/BlogCatalog/IE_seeds/topk_outplushyper_k50.txt \
+  --epsilon 0.2 \
+  --delta 0.01 \
+  --seed 1 \
+  --output result/ie.jsonl
 ```
 
-No third-party C++ libraries are required.
-
-## Input Files
-
-A small example dataset is provided at `data/BlogCatalog`. Each dataset directory should contain:
-
-```text
-edges.txt
-hyperedges.txt
-hyperedge_thresholds.txt
-```
-
-`edges.txt`:
-
-```text
-# <num_nodes> <num_edges>
-u v
-u v p
-```
-
-Each edge is directed `u -> v`. If `p` is omitted, the program uses `p(u,v)=1/InDeg(v)`.
-
-`hyperedges.txt`:
-
-```text
-# <num_hyperedges>
-v1 v2 v3 ...
-```
-
-`hyperedge_thresholds.txt`:
-
-```text
-# <num_hyperedges>
-theta_1
-theta_2
-...
-```
-
-The `i`-th threshold corresponds to the `i`-th hyperedge.
+IE methods: `rtw-est`, `rtw-fixed`, `mc-htc`, `mc-htc-adaptive`, and `ur-ie`. Use `--fixed-samples` with `rtw-fixed`; the forward MC methods use `--epsilon` and `--delta`. You can also pass node IDs directly, for example `--seeds 1,5,10`.
 
 ## Influence Maximization
-
-Example:
 
 ```bash
 ./build/htc_im \
   --data data/BlogCatalog \
+  --hyperedge-thresholds-file data/BlogCatalog/hyperedge_thresholds_uniform.txt \
   --method rtw-greedy-p \
-  --k 50 \
+  --k 10 \
   --epsilon 0.2 \
   --delta 0.01 \
   --lambda auto \
-  --theta0 10000 \
-  --mc-simulations 10000 \
+  --theta0 1000 \
+  --mc-simulations 1000 \
   --seed 1 \
   --output result/im.jsonl
 ```
+
+This example uses small budgets for a quick run. `--theta0` sets the RTW-Greedy-P training sample budget, and `--mc-simulations` sets the independent forward MC budget for evaluating the returned seed set.
 
 Supported IM methods:
 
@@ -86,41 +60,18 @@ htc-ce, htc-ce-hist,
 hci1-tm, hci2-tm, hn-moea-htc
 ```
 
-## Influence Estimation
+## Input Files
 
-Example:
+Node IDs are zero-based. The default input files are resolved from `--data`:
 
-```bash
-./build/htc_ie \
-  --data data/BlogCatalog \
-  --method rtw-est \
-  --seeds-file data/BlogCatalog/IE_seeds/topk_outplushyper_k50.txt \
-  --epsilon 0.2 \
-  --delta 0.01 \
-  --seed 1 \
-  --output result/ie.jsonl
-```
+| File | Format |
+|---|---|
+| `edges.txt` | Header `# <num_nodes> <num_edges>`, then one directed edge `u v` or `u v p` per line. The two-column format uses weighted-cascade probabilities, `p(u,v) = 1 / indegree(v)`. |
+| `hyperedges.txt` | Header `# <num_hyperedges>`, then one list of member IDs per line. |
+| `hyperedge_thresholds.txt` | Header `# <num_hyperedges>`, then one integer threshold per line in the same order as the hyperedge file. |
 
-Alternatively, seeds can be provided directly by `--seeds 1,5,10`.
-
-Supported IE methods:
-
-```text
-rtw-est, rtw-fixed, mc-htc, ur-ie
-```
-
-## Optional File Overrides
-
-The default input paths are resolved from `--data`. They can be overridden by:
-
-```text
---edges-file <path>
---hyperedges-file <path>
---hyperedge-thresholds-file <path>
-```
+Use `--edges-file`, `--hyperedges-file`, and `--hyperedge-thresholds-file` to select different files. See the [preprocessing guide](preprocessing/PREPROCESSING.md) for commands to construct these inputs.
 
 ## Output
 
-Results are written as JSONL to `--output`. A readable companion file with suffix `.readable.txt` is also generated.
-
-Important fields include runtime, peak memory, selected seeds, empirical influence, RTW sample counts, RR sample counts, and certificate-related quantities.
+The IE and IM executables write JSON Lines to `--output` and a companion `.readable.txt` file. IE reports the influence estimate, sample count, and runtime. IM reports the selected seeds, their estimated influence, selection time, peak resident memory, and method-specific diagnostics.

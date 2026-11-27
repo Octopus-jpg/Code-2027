@@ -19,6 +19,7 @@
 #include "htc/cascade.hpp"
 #include "htc/random.hpp"
 #include "htc/runtime_clock.hpp"
+#include "htc/statistics.hpp"
 
 namespace htc {
 namespace {
@@ -173,7 +174,8 @@ double estimate_htc_influence(const HybridHypergraph& graph,
                               const std::vector<NodeId>& seeds,
                               Count simulations,
                               std::uint64_t seed,
-                              const InfluenceEvalOptions& options = InfluenceEvalOptions()) {
+                              const InfluenceEvalOptions& options = InfluenceEvalOptions(),
+                              MCStatistics* statistics = nullptr) {
     if (simulations == 0U) {
         throw std::invalid_argument("simulations must be > 0");
     }
@@ -184,13 +186,21 @@ double estimate_htc_influence(const HybridHypergraph& graph,
                             simulations,
                             options.progress_percent);
     double total = 0.0;
+    OnlineStatistics moments;
     for (Count i = 0; i < simulations; ++i) {
-        total += static_cast<double>(
-            HTCCascadeSimulator::simulate_spread(graph, seeds, &random, options.simulation_tag));
+        const NodeId spread =
+            HTCCascadeSimulator::simulate_spread(graph, seeds, &random, options.simulation_tag);
+        total += static_cast<double>(spread);
+        if (statistics != nullptr) {
+            moments.add(static_cast<long double>(spread));
+        }
         if (!options.method_tag.empty() && !options.phase_tag.empty() &&
             options.progress_percent > 0U) {
             tracker.maybe_log(i + 1U);
         }
+    }
+    if (statistics != nullptr) {
+        *statistics = moments.summarize();
     }
     return total / static_cast<double>(simulations);
 }
@@ -212,7 +222,10 @@ IMResult evaluate_seed_set(const HybridHypergraph& graph,
     options.method_tag = method_tag;
     options.phase_tag = "final_eval";
     options.progress_percent = kFinalEvalProgressPercentStep;
-    result.empirical_influence = estimate_htc_influence(graph, seeds, simulations, seed, options);
+    result.empirical_influence =
+        estimate_htc_influence(graph, seeds, simulations, seed, options, &result.eval_statistics);
+    result.eval_samples = result.eval_statistics.samples;
+    result.time_final_evaluation_seconds = elapsed_seconds(t_eval, SteadyClock::now());
     log_phase_end(method_tag,
                   "final_eval",
                   t_eval,

@@ -1194,10 +1194,22 @@ MaxCoverResult max_cover(const std::vector<std::vector<Count>>& node_to_rr,
                          const std::vector<RRSet>& rr_sets,
                          NodeId num_nodes,
                          Budget k) {
-    if (k >= 1000U) {
-        return max_cover_topk(node_to_rr, rr_sets, num_nodes, k);
+    MaxCoverResult result = k >= 1000U ? max_cover_topk(node_to_rr, rr_sets, num_nodes, k)
+                                      : max_cover_lazy(node_to_rr, rr_sets, num_nodes, k);
+    if (result.seeds.size() < std::min<Budget>(k, num_nodes)) {
+        // The lazy buckets omit degree zero. Saturated coverage still needs exactly k real seeds.
+        std::vector<std::uint8_t> selected(num_nodes, 0U);
+        for (NodeId node : result.seeds) { selected[node] = 1U; }
+        for (NodeId node = 0; node < num_nodes && result.seeds.size() < k; ++node) {
+            if (selected[node] == 0U) { result.seeds.push_back(node); }
+        }
+        if (!rr_sets.empty() && result.covered_rr == rr_sets.size()) {
+            const double exact_empirical = static_cast<double>(num_nodes);
+            result.bound_last = exact_empirical;
+            result.bound_min = std::min(result.bound_min, exact_empirical);
+        }
     }
-    return max_cover_lazy(node_to_rr, rr_sets, num_nodes, k);
+    return result;
 }
 
 Count doubled_rr_target(Count base, Count idx) {
@@ -1539,6 +1551,10 @@ OPIMProxyResult OPIMProxy::run(const ICGraph& graph,
         best.seeds = cover_result.seeds;
         best.upper_bound = upper_bound;
         best.rr_samples = num_r * 2U;
+        if (std::isfinite(upper_opt) && upper_opt > 0.0) {
+            best.confidence_upper_bound = std::min(
+                n, std::max(static_cast<double>(k), upper_opt * n / static_cast<double>(num_r)));
+        }
 
         if (enable_progress_log) {
             const double approx_target = approx - epsilon;
@@ -1553,6 +1569,7 @@ OPIMProxyResult OPIMProxy::run(const ICGraph& graph,
         }
 
         if (approx_opimc >= approx - epsilon) {
+            best.converged = true;
             if (enable_progress_log) {
                 std::cout << "[opim-c] converged: iter=" << (iter + 1U)
                           << ", rr_samples=" << best.rr_samples

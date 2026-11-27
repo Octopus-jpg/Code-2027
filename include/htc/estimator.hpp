@@ -28,6 +28,7 @@ public:
     explicit MCEstimator(const HybridHypergraph& graph);
 
     IEResult estimate(const std::vector<NodeId>& seeds, Count simulations, std::uint64_t seed) const;
+    IEResult estimate_adaptive(const std::vector<NodeId>& seeds, const IEConfig& config) const;
 
 private:
     const HybridHypergraph& graph_;
